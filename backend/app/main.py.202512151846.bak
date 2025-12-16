@@ -1,0 +1,138 @@
+import sqlite3
+import os
+import subprocess
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+
+app = FastAPI(title="Cowpea Adapter API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# === 配置路径 ===
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_FILE = os.path.join(BASE_DIR, "cowpea.db")
+VCF_FILE = "/var/www/jbrowse2/cowpea_YSD20_vs_SRR22136228.reheader.vcf.gz"
+
+# ✨✨✨ 修正：指向真实的 .gz 基因组文件 ✨✨✨
+# 路径依据: 你提供的 ll 命令结果
+FASTA_FILE = "/DATABASE-1/Cowpea_Hifi/01_DB/genome_fa/vigun.IT97K-499-35.gnm1.QnBW.genome_main.fna.gz"
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row 
+    return conn
+
+# === 核心逻辑 ===
+def find_gene_in_db(query: str):
+    if not os.path.exists(DB_FILE): return None
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT * FROM features WHERE id = ? OR name = ? LIMIT 1", (query, query))
+    row = c.fetchone()
+    if not row:
+        c.execute("SELECT * FROM features WHERE id LIKE ? OR name LIKE ? LIMIT 1", (f"%{query}", f"%{query}"))
+        row = c.fetchone()
+    conn.close()
+    if row: return dict(row)
+    return None
+
+def search_genes_fuzzy(query: str, limit: int = 20):
+    if not os.path.exists(DB_FILE): return []
+    conn = get_db_connection()
+    c = conn.cursor()
+    search_term = f"%{query}%"
+    sql = """
+        SELECT id, name, description, type 
+        FROM features 
+        WHERE id LIKE ? OR name LIKE ? OR description LIKE ?
+        ORDER BY length(id) ASC LIMIT ?
+    """
+    c.execute(sql, (search_term, search_term, search_term, limit))
+    rows = c.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def fetch_variants_from_vcf(seqid: str, start: int, end: int):
+    if not os.path.exists(VCF_FILE): return []
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["tabix", VCF_FILE, region]
+    variants = []
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0: return []
+        for line in result.stdout.splitlines():
+            cols = line.split('\t')
+            if len(cols) < 5: continue
+            variants.append({
+                "seqid": cols[0], "pos": int(cols[1]), 
+                "ref": cols[3], "alt": cols[4], "info": cols[7]
+            })
+    except Exception: return []
+    return variants
+
+# 提取序列逻辑 (Samtools 支持 .gz)
+def get_fasta_seq(seqid: str, start: int, end: int, strand: str):
+    # Samtools faidx 可以直接读 .gz，前提是有 .gzi 或 .fai 索引
+    # 如果索引不存在，samtools 会尝试建立（需要写权限）
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["samtools", "faidx", FASTA_FILE, region]
+    
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            return f"Error running samtools: {result.stderr}"
+        return result.stdout
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# === Endpoints ===
+
+@app.get("/")
+def root():
+    return {"ok": True}
+
+@app.get("/api/v1/search")
+def search(q: str = Query(..., min_length=2)):
+    results = search_genes_fuzzy(q)
+    return {"query": q, "results": results}
+
+@app.get("/api/v1/a/{assembly}/gene/{gene_id}")
+def gene(assembly: str, gene_id: str):
+    feat = find_gene_in_db(gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    return {
+        "assembly": assembly,
+        "gene_id": feat['id'], 
+        "full_id": feat['full_id'],
+        "name": feat['name'],
+        "description": feat['description'], 
+        "location": {
+            "seqid": feat['seqid'],
+            "start": feat['start'],
+            "end": feat['end'],
+            "strand": feat['strand']
+        }
+    }
+
+@app.get("/api/v1/a/{assembly}/seq/{gene_id}", response_class=PlainTextResponse)
+def get_sequence(assembly: str, gene_id: str):
+    feat = find_gene_in_db(gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    seq_str = get_fasta_seq(feat['seqid'], feat['start'], feat['end'], feat['strand'])
+    return seq_str
+
+@app.get("/api/v1/a/{assembly}/expression/gene/{gene_id}")
+def expression(assembly: str, gene_id: str):
+    return {"gene_id": gene_id, "samples": [{"tissue": "leaf", "value": 12.3}, {"tissue": "root", "value": 3.4}]}
+
+@app.get("/api/v1/a/{assembly}/variants/region")
+def variants_region(assembly: str, seqid: str, start: int, end: int, sampleset: str = "all"):
+    vars_list = fetch_variants_from_vcf(seqid, start, end)
+    return {"region": {"seqid": seqid, "start": start, "end": end}, "count": len(vars_list), "variants": vars_list}

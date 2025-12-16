@@ -1,0 +1,209 @@
+<template>
+  <div class="layout">
+    <!-- Left: controls -->
+    <section class="left">
+      <div class="card">
+        <h3>Controls</h3>
+
+        <label>assembly</label>
+        <input v-model.trim="assembly" />
+
+        <label>gene</label>
+        <input v-model.trim="geneId" />
+
+        <label>sampleset</label>
+        <input v-model.trim="sampleset" />
+
+        <button @click="reloadAll">Reload</button>
+
+        <p class="hint">提示：后续把 sampleset 做成下拉框即可。</p>
+      </div>
+    </section>
+
+    <!-- Middle: jbrowse -->
+    <section class="mid">
+      <div class="card fill">
+        <h3>Genome Browser (JBrowse2 iframe)</h3>
+        <iframe class="frame" :src="jbrowseSrc"></iframe>
+      </div>
+    </section>
+
+    <!-- Right: summaries -->
+    <section class="right">
+      <div class="card">
+        <h3>Gene Summary</h3>
+        <div v-if="geneErr" class="err">{{ geneErr }}</div>
+        <div v-else-if="geneData" class="kv">
+          <div><b>assembly</b>: {{ geneData.assembly }}</div>
+          <div><b>gene_id</b>: {{ geneData.gene_id }}</div>
+          <div><b>seqid</b>: {{ geneData.location?.seqid }}</div>
+          <div><b>start</b>: {{ geneData.location?.start }}</div>
+          <div><b>end</b>: {{ geneData.location?.end }}</div>
+          <div><b>strand</b>: {{ geneData.location?.strand }}</div>
+          <div class="note"><b>note</b>: {{ geneData.note }}</div>
+        </div>
+        <div v-else class="muted">Loading...</div>
+      </div>
+
+      <div class="card">
+        <h3>Expression (FPKM)</h3>
+        <div v-if="exprErr" class="err">{{ exprErr }}</div>
+        <table v-else-if="exprData?.samples?.length" class="tbl">
+          <thead><tr><th>tissue</th><th>value</th></tr></thead>
+          <tbody>
+            <tr v-for="(s, i) in exprData.samples" :key="i">
+              <td>{{ s.tissue }}</td>
+              <td>{{ s.value }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="muted">No expression data</div>
+      </div>
+
+      <div class="card">
+        <h3>Variants (Region)</h3>
+        <div v-if="varErr" class="err">{{ varErr }}</div>
+        <pre v-else class="pre">{{ varData ? JSON.stringify(varData, null, 2) : 'Loading...' }}</pre>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed } from 'vue'
+
+const assembly = ref('it97')
+const geneId = ref('Vigun01g000110.1')
+const sampleset = ref('all')
+
+// 你后端如果通过 Vite proxy 暴露：就用 ''（相对路径）
+// 如果你就是要直连 8787：改成 'http://10.2.18.77:8787'
+const API_BASE = ''
+
+const geneData = ref<any>(null)
+const exprData = ref<any>(null)
+const varData = ref<any>(null)
+
+const geneErr = ref('')
+const exprErr = ref('')
+const varErr = ref('')
+
+async function jget(url: string) {
+  const r = await fetch(url)
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+  return await r.json()
+}
+
+async function loadGene() {
+  geneErr.value = ''
+  geneData.value = null
+  const url = `${API_BASE}/api/v1/a/${encodeURIComponent(assembly.value)}/gene/${encodeURIComponent(geneId.value)}`
+  geneData.value = await jget(url)
+}
+
+async function loadExpr() {
+  exprErr.value = ''
+  exprData.value = null
+  const url = `${API_BASE}/api/v1/a/${encodeURIComponent(assembly.value)}/expression/gene/${encodeURIComponent(geneId.value)}?sampleset=${encodeURIComponent(sampleset.value)}`
+  exprData.value = await jget(url)
+}
+
+async function loadVars() {
+  varErr.value = ''
+  varData.value = null
+
+  // 优先用 gene -> location，再查 region variants
+  if (!geneData.value?.location?.seqid) {
+    varErr.value = 'No gene location; cannot query region variants.'
+    return
+  }
+  const { seqid, start, end } = geneData.value.location
+  const url = `${API_BASE}/api/v1/a/${encodeURIComponent(assembly.value)}/variants/region?seqid=${encodeURIComponent(seqid)}&start=${start}&end=${end}&sampleset=${encodeURIComponent(sampleset.value)}`
+  varData.value = await jget(url)
+}
+
+async function reloadAll() {
+  try {
+    await loadGene()
+  } catch (e: any) {
+    geneErr.value = String(e?.message || e)
+    return
+  }
+
+  try {
+    await loadExpr()
+  } catch (e: any) {
+    exprErr.value = String(e?.message || e)
+  }
+
+  try {
+    await loadVars()
+  } catch (e: any) {
+    varErr.value = String(e?.message || e)
+  }
+}
+
+const JBROWSE_BASE = (import.meta as any).env?.VITE_JBROWSE_URL || 'http://10.2.18.77:7477/jbrowse2/'
+
+// 你这里把“短名 it97”映射到 jbrowse 里真正的 assembly name
+function mapAsmToJbrowseName(a: string) {
+  if (a === 'it97') return 'vigun.IT97K-499-35.gnm1'
+  return a
+}
+
+const jbrowseSrc = computed(() => {
+  const asmName = mapAsmToJbrowseName(assembly.value)
+
+  // 如果 gene location 已知：用坐标定位（最稳）
+  if (geneData.value?.location?.seqid) {
+    const { seqid, start, end } = geneData.value.location
+    const loc = `${seqid}:${start}..${end}`
+    return `${JBROWSE_BASE}?assembly=${encodeURIComponent(asmName)}&loc=${encodeURIComponent(loc)}`
+  }
+
+  // 否则先至少指定 assembly；也可以尝试 loc=geneId（依赖 text search）
+  return `${JBROWSE_BASE}?assembly=${encodeURIComponent(asmName)}`
+})
+
+// init
+reloadAll()
+</script>
+
+<style scoped>
+.layout{
+  display:grid;
+  grid-template-columns: 2fr 6fr 2fr; /* 2:6:2 */
+  gap:12px;
+  padding:12px;
+  width:100%;
+  box-sizing:border-box;
+}
+.card{
+  border:1px solid #e5e7eb;
+  border-radius:12px;
+  padding:12px;
+  background:#fff;
+}
+.fill{ height: calc(100vh - 24px); display:flex; flex-direction:column; }
+.frame{ flex:1; width:100%; border:0; border-radius:10px; }
+
+.left input, .left button{
+  width:100%;
+  box-sizing:border-box;
+  margin:6px 0 10px 0;
+  padding:10px;
+  border-radius:10px;
+  border:1px solid #d1d5db;
+}
+.left button{ cursor:pointer; }
+.hint{ color:#6b7280; font-size:13px; margin-top:8px; }
+
+.kv{ font-size:14px; line-height:1.5; }
+.note{ margin-top:8px; color:#374151; }
+.tbl{ width:100%; border-collapse:collapse; font-size:14px; }
+.tbl th,.tbl td{ border-bottom:1px solid #eee; padding:6px 4px; text-align:left; }
+.pre{ max-height: 35vh; overflow:auto; background:#f9fafb; padding:8px; border-radius:10px; }
+
+.err{ color:#b91c1c; white-space:pre-wrap; }
+.muted{ color:#6b7280; }
+</style>

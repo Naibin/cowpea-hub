@@ -1,0 +1,185 @@
+import sqlite3
+import os
+import subprocess
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from app.config import ASSEMBLIES, BASE_DIR, DB_FILE
+
+app = FastAPI(title="Cowpea Adapter API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# === VCF 配置 ===
+# ⚠️ 确保这个路径是你服务器上真实的 VCF 文件路径
+VCF_FILE = "/var/www/jbrowse2/cowpea_YSD20_vs_SRR22136228.reheader.vcf.gz"
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row 
+    return conn
+
+# === 核心逻辑 ===
+
+# 1. 基因查找
+def find_gene_in_db(assembly: str, query: str):
+    if not os.path.exists(DB_FILE): return None
+    if assembly not in ASSEMBLIES: return None
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    
+    # 优先精确匹配
+    sql = "SELECT * FROM features WHERE assembly = ? AND (id = ? OR name = ?) LIMIT 1"
+    c.execute(sql, (assembly, query, query))
+    row = c.fetchone()
+    
+    # 模糊/后缀匹配
+    if not row:
+        sql_like = "SELECT * FROM features WHERE assembly = ? AND (id LIKE ? OR name LIKE ?) LIMIT 1"
+        c.execute(sql_like, (assembly, f"%{query}", f"%{query}"))
+        row = c.fetchone()
+        
+    conn.close()
+    if row: return dict(row)
+    return None
+
+# 2. 搜索建议
+def search_genes_fuzzy(query: str, assembly: str = None, limit: int = 20):
+    if not os.path.exists(DB_FILE): return []
+    conn = get_db_connection()
+    c = conn.cursor()
+    search_term = f"%{query}%"
+    
+    if assembly and assembly != 'all':
+        sql = """
+            SELECT id, assembly, name, description, type 
+            FROM features 
+            WHERE assembly = ? AND (id LIKE ? OR name LIKE ? OR description LIKE ?)
+            ORDER BY length(id) ASC LIMIT ?
+        """
+        c.execute(sql, (assembly, search_term, search_term, search_term, limit))
+    else:
+        sql = """
+            SELECT id, assembly, name, description, type 
+            FROM features 
+            WHERE id LIKE ? OR name LIKE ? OR description LIKE ?
+            ORDER BY length(id) ASC LIMIT ?
+        """
+        c.execute(sql, (search_term, search_term, search_term, limit))
+
+    rows = c.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+# 3. FASTA 提取
+def get_fasta_seq(assembly: str, seqid: str, start: int, end: int, strand: str):
+    conf = ASSEMBLIES.get(assembly)
+    if not conf: return "Error: Unknown assembly"
+    fasta_path = conf['fasta']
+    
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["samtools", "faidx", fasta_path, region]
+    
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            return f"Error running samtools: {result.stderr}"
+        return result.stdout
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# 4. VCF 变异提取 (✨ 核心修复)
+def fetch_variants_from_vcf(seqid: str, start: int, end: int):
+    if not os.path.exists(VCF_FILE):
+        print(f"VCF not found: {VCF_FILE}")
+        return []
+        
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["tabix", VCF_FILE, region]
+    
+    variants = []
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            # tabix 如果查不到数据可能会返回非0，或者文件有问题
+            return []
+            
+        for line in result.stdout.splitlines():
+            cols = line.split('\t')
+            if len(cols) < 5: continue
+            variants.append({
+                "seqid": cols[0], 
+                "pos": int(cols[1]), 
+                "ref": cols[3], 
+                "alt": cols[4], 
+                "info": cols[7]
+            })
+    except Exception as e:
+        print(f"Tabix error: {e}")
+        return []
+    return variants
+
+# === Endpoints ===
+
+@app.get("/")
+def root():
+    return {"ok": True}
+
+@app.get("/api/v1/assemblies")
+def list_assemblies():
+    return [{"id": k, "name": v["name"]} for k, v in ASSEMBLIES.items()]
+
+@app.get("/api/v1/search")
+def search(q: str = Query(..., min_length=2), assembly: str = Query(None)):
+    results = search_genes_fuzzy(q, assembly)
+    return {"query": q, "assembly": assembly, "results": results}
+
+@app.get("/api/v1/a/{assembly}/gene/{gene_id}")
+def gene(assembly: str, gene_id: str):
+    feat = find_gene_in_db(assembly, gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    return {
+        "assembly": assembly,
+        "gene_id": feat['id'], 
+        "full_id": feat['full_id'],
+        "name": feat['name'],
+        "description": feat['description'], 
+        "location": {"seqid": feat['seqid'],"start": feat['start'],"end": feat['end'],"strand": feat['strand']}
+    }
+
+@app.get("/api/v1/a/{assembly}/seq/{gene_id}", response_class=PlainTextResponse)
+def get_sequence(assembly: str, gene_id: str):
+    feat = find_gene_in_db(assembly, gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    return get_fasta_seq(assembly, feat['seqid'], feat['start'], feat['end'], feat['strand'])
+
+@app.get("/api/v1/a/{assembly}/expression/gene/{gene_id}")
+def expression(assembly: str, gene_id: str):
+    return {"gene_id": gene_id, "samples": [{"tissue": "leaf", "value": 12.3}, {"tissue": "root", "value": 3.4}]}
+
+# ✨✨✨ 修复了这里 ✨✨✨
+@app.get("/api/v1/a/{assembly}/variants/region")
+def variants_region(assembly: str, seqid: str, start: int, end: int, sampleset: str = "all"):
+    # 逻辑：目前只有 it97 这一套基因组配置了 VCF 文件
+    if assembly == 'it97':
+        # 真正去调用 Tabix
+        vars_list = fetch_variants_from_vcf(seqid, start, end)
+        return {
+            "region": {"seqid": seqid, "start": start, "end": end}, 
+            "count": len(vars_list), 
+            "variants": vars_list
+        }
+    
+    # 其他基因组 (如 cb5-2) 暂时没有 VCF，返回空列表，防止 404 报错
+    return {
+        "region": {"seqid": seqid}, 
+        "count": 0, 
+        "variants": []
+    }

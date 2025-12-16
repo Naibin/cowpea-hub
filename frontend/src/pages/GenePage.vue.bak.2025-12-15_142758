@@ -1,0 +1,233 @@
+<template>
+  <div class="layout">
+    <!-- LEFT -->
+    <section class="col left">
+      <div class="card">
+        <div class="card-title">Controls</div>
+
+        <label class="lbl">assembly</label>
+        <input class="inp" v-model="assembly" />
+
+        <label class="lbl">gene</label>
+        <input class="inp" v-model="gene" />
+
+        <label class="lbl">sampleset</label>
+        <input class="inp" v-model="sampleset" />
+
+        <button class="btn" @click="reloadAll">Reload</button>
+
+        <div class="hint">提示：后续把 sampleset 做成 pop 下拉框即可。</div>
+      </div>
+    </section>
+
+    <!-- MID -->
+    <section class="mid">
+      <div class="card">
+        <div class="card-title">Genome Browser (JBrowse2 iframe)</div>
+        <iframe class="jbrowseFrame" :src="jbrowseSrc"></iframe>
+      </div>
+    </section>
+
+    <!-- RIGHT -->
+    <section class="col right">
+      <div class="card">
+        <div class="card-title">Gene Summary</div>
+        <div v-if="geneErr" class="err">{{ geneErr }}</div>
+        <pre v-else class="pre">{{ geneJson }}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Expression (FPKM)</div>
+        <div v-if="expErr" class="err">{{ expErr }}</div>
+        <pre v-else class="pre">{{ expJson }}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Variants (Region)</div>
+        <div v-if="varErr" class="err">{{ varErr }}</div>
+        <pre v-else class="pre">{{ varJson }}</pre>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+
+const assembly = ref('it97')
+const gene = ref('Vigun01g000110.1')
+const sampleset = ref('all')
+
+// API 走 Vite proxy：/api -> VITE_API_HOST
+const apiBase = '/api'
+
+// JBrowse：用你在 Tripal 上做的反向代理更稳（避免 3000/跨域/防火墙）
+const jbrowseBase =
+  import.meta.env.VITE_JBROWSE_URL || 'http://10.2.18.77:7477/jbrowse2/'
+
+// 注意：不同 JBrowse2 版本 URL 参数不完全一致；先只用 base，别硬拼 loc/assembly
+const jbrowseSrc = computed(() => jbrowseBase)
+
+const geneJson = ref('{}')
+const expJson = ref('{}')
+const varJson = ref('{}')
+
+const geneErr = ref('')
+const expErr = ref('')
+const varErr = ref('')
+
+async function getJson(url: string) {
+  const r = await fetch(url, { headers: { Accept: 'application/json' } })
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+  return await r.json()
+}
+
+async function reloadAll() {
+  geneErr.value = expErr.value = varErr.value = ''
+
+  try {
+    const x = await getJson(
+      `${apiBase}/v1/a/${encodeURIComponent(assembly.value)}/gene/${encodeURIComponent(
+        gene.value,
+      )}`,
+    )
+    geneJson.value = JSON.stringify(x, null, 2)
+  } catch (e: any) {
+    geneErr.value = `Request failed: ${e?.message || e}`
+    geneJson.value = '{}'
+  }
+
+  try {
+    const x = await getJson(
+      `${apiBase}/v1/a/${encodeURIComponent(
+        assembly.value,
+      )}/expression/gene/${encodeURIComponent(gene.value)}?sampleset=${encodeURIComponent(
+        sampleset.value,
+      )}`,
+    )
+    expJson.value = JSON.stringify(x, null, 2)
+  } catch (e: any) {
+    expErr.value = `Request failed: ${e?.message || e}`
+    expJson.value = '{}'
+  }
+
+  try {
+    const x = await getJson(
+      `${apiBase}/v1/a/${encodeURIComponent(
+        assembly.value,
+      )}/variants/gene/${encodeURIComponent(gene.value)}?sampleset=${encodeURIComponent(
+        sampleset.value,
+      )}`,
+    )
+    varJson.value = JSON.stringify(x, null, 2)
+  } catch (e: any) {
+    varErr.value = `Request failed: ${e?.message || e}`
+    varJson.value = '{}'
+  }
+}
+
+reloadAll()
+</script>
+
+<style scoped>
+/* ====== 关键：2:6:2 三栏 ====== */
+.layout {
+  display: grid;
+  grid-template-columns: 2fr 6fr 2fr;
+  gap: 12px;
+  height: 100vh;
+  padding: 12px;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.col {
+  min-width: 260px;
+  overflow: auto;
+}
+
+.mid {
+  min-width: 720px;
+  overflow: auto;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  margin-bottom: 12px;
+}
+
+.card-title {
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+.lbl {
+  display: block;
+  margin-top: 10px;
+  font-size: 13px;
+  color: #374151;
+  text-align: center;
+}
+
+.inp {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  outline: none;
+  margin-top: 6px;
+}
+
+.btn {
+  width: 100%;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.hint {
+  margin-top: 10px;
+  font-size: 12px;
+  color: #6b7280;
+  text-align: center;
+}
+
+.jbrowseFrame {
+  width: 100%;
+  height: calc(100vh - 80px);
+  border: 0;
+  border-radius: 12px;
+  background: #f3f4f6;
+}
+
+.pre {
+  background: #f9fafb;
+  border: 1px dashed #e5e7eb;
+  border-radius: 12px;
+  padding: 10px;
+  max-height: 260px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    'Liberation Mono', 'Courier New', monospace;
+  font-size: 12px;
+}
+
+.err {
+  color: #b91c1c;
+  font-weight: 700;
+  padding: 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+}
+</style>

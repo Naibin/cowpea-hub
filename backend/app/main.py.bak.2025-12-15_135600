@@ -1,0 +1,68 @@
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="Cowpea Adapter API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # 开发期放开；上线再收紧到你的域名
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+def root():
+    return {"ok": True, "docs": "/docs"}
+
+@app.get("/api/v1/assemblies")
+def assemblies():
+    return [{"id": "it97", "name": "vigun.IT97K-499-35.gnm1"}]
+
+@app.get("/api/v1/a/{assembly}/gene/{gene_id}")
+def gene(assembly: str, gene_id: str):
+    # TODO: 这里将来接 GFF/Chado/SQLite/Whatever
+    return {
+        "assembly": assembly,
+        "gene_id": gene_id,
+        "name": gene_id,
+        "location": {"seqid": "vigun.IT97K-499-35.gnm1.Vu01", "start": 100000, "end": 110000, "strand": "+"},
+        "note": "OK (stub)"
+    }
+
+# 你前端正在请求：/api/v1/it97/expression/gene/<gene>
+@app.get("/api/v1/{assembly}/expression/gene/{gene_id}")
+def expression(assembly: str, gene_id: str):
+    # TODO: 这里将来接你的 FPKM 表
+    return {
+        "assembly": assembly,
+        "gene_id": gene_id,
+        "unit": "FPKM",
+        "samples": [
+            {"tissue": "leaf", "value": 12.3},
+            {"tissue": "root", "value": 3.4},
+            {"tissue": "flower", "value": 0.8},
+        ],
+        "note": "OK (stub)"
+    }
+
+# 你前端将来会请求：/api/v1/it97/variants/region?seqid&start&end&sampleset
+@app.get("/api/v1/{assembly}/variants/region")
+def variants_region(
+    assembly: str,
+    seqid: str = Query(...),
+    start: int = Query(..., ge=1),
+    end: int = Query(..., ge=1),
+    sampleset: str = Query("all"),
+):
+    # TODO: 这里将来接 tabix (VCF) / bcftools query
+    return {
+        "assembly": assembly,
+        "region": {"seqid": seqid, "start": start, "end": end},
+        "sampleset": sampleset,
+        "variants": [
+            {"pos": start + 10, "ref": "A", "alt": "G", "type": "SNP"},
+            {"pos": start + 55, "ref": "T", "alt": "C", "type": "SNP"},
+        ],
+        "note": "OK (stub)"
+    }

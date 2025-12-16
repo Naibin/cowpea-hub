@@ -1,0 +1,287 @@
+<template>
+  <div class="page">
+    <div class="layout">
+      <section class="main">
+        <div class="card mainCard">
+          <div class="cardHeader">
+            <span class="cardTitle">Genome Browser</span>
+            <span v-if="loading" class="tag loading-tag">Loading...</span>
+            <span v-else-if="geneJson" class="tag success-tag">Ready</span>
+            <span v-else class="tag info-tag">Waiting</span>
+          </div>
+
+          <div v-if="loading" class="skeleton-box" style="height: 100%"></div>
+
+          <iframe
+            v-else-if="jbrowseSrc"
+            class="jbrowseFrame"
+            :src="jbrowseSrc"
+            loading="lazy"
+          ></iframe>
+
+          <div v-else class="empty-state">
+            <div class="empty-icon">🌱</div>
+            <h3>Welcome to Cowpea Browser</h3>
+            <p>Enter a Gene ID to visualize genome tracks & variants.</p>
+            
+            <div class="examples">
+              Try valid gene: 
+              <span @click="fill('Vigun01g000100.1')" class="link">Vigun01g000100.1</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="side">
+        <div class="card controlsCard">
+          <div class="cardTitle">Controls</div>
+          
+          <div class="form-group">
+            <label>Assembly</label>
+            <input class="inp" v-model="assemblyInput" readonly title="Fixed to it97"/>
+          </div>
+
+          <div class="form-group">
+            <label>Gene ID</label>
+            <input 
+              class="inp" 
+              v-model="geneInput" 
+              placeholder="e.g. Vigun01g000100.1" 
+              @keyup.enter="reloadRoute"
+            />
+          </div>
+
+          <div class="form-group">
+            <label>SampleSet</label>
+            <select class="inp" v-model="samplesetInput" @change="reloadRoute">
+              <option value="all">all</option>
+              <option value="pop_05">pop_05</option>
+            </select>
+          </div>
+
+          <button class="btn" @click="reloadRoute" :disabled="loading">
+            {{ loading ? 'Searching...' : 'Go / Reload' }}
+          </button>
+        </div>
+
+        <div class="card">
+          <div class="cardTitle">Gene Summary</div>
+          <div v-if="loading">
+             <div class="skeleton-text" style="width: 60%"></div>
+             <div class="skeleton-text" style="width: 80%"></div>
+          </div>
+          <div v-else-if="!geneJson" class="hint">No gene selected</div>
+          <div v-else class="kv-list">
+             <div class="kv"><span>ID:</span> <b class="copyable">{{ geneJson.gene_id }}</b></div>
+             <div class="kv">
+               <span>Loc:</span> 
+               <span>{{ geneJson.location?.seqid }}:{{ geneJson.location?.start }}..{{ geneJson.location?.end }}</span>
+             </div>
+             <div class="kv"><span>Strand:</span> <span>{{ geneJson.location?.strand }}</span></div>
+          </div>
+        </div>
+
+        <div class="card" style="flex: 1; min-height: 200px; display: flex; flex-direction: column;">
+          <div class="cardTitle">
+            Variants 
+            <span v-if="varJson" class="badge">{{ varJson.count }}</span>
+          </div>
+          
+          <div v-if="loading" class="table-container">
+             <div v-for="i in 5" :key="i" class="skeleton-text" style="margin: 10px 0;"></div>
+          </div>
+          
+          <div v-else-if="varErr" class="err">{{ varErr }}</div>
+          <div v-else-if="!varJson" class="hint">Loading or Empty...</div>
+          <div v-else-if="varJson.variants.length === 0" class="hint-box">
+            No variants found in this region.
+          </div>
+          
+          <div v-else class="table-container">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Pos</th>
+                  <th>Ref</th>
+                  <th>Alt</th>
+                  <th>Info</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(v, idx) in varJson.variants" :key="idx" class="hover-row">
+                  <td>{{ v.pos }}</td>
+                  <td><span class="base-tag">{{ v.ref }}</span></td>
+                  <td><span class="base-tag alt">{{ v.alt }}</span></td>
+                  <td class="small-text" :title="v.info">{{ v.info }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+const route = useRoute()
+const router = useRouter()
+const API_BASE = import.meta.env.VITE_API_BASE || '/api/v1'
+const JBROWSE_BASE = import.meta.env.VITE_JBROWSE_URL || 'http://10.2.18.77:7477/jbrowse2/'
+
+// Tracks
+const VCF_TRACK_ID = 'cowpea_YSD20_vs_SRR22136228'
+const GFF_TRACK_ID = 'vigun.IT97K-499-35.gnm1.ann2.FD7K.gene_models_main.gff3'
+
+// State
+const assemblyInput = ref('it97')
+const geneInput = ref('')
+const samplesetInput = ref('all')
+const loading = ref(false)
+
+const geneJson = ref<any>(null)
+const varJson = ref<any>(null)
+const varErr = ref('')
+
+// Computed
+const jbrowseSrc = computed(() => {
+  const loc = geneJson.value?.location
+  if (!loc) return ''
+  
+  const start = Number(loc.start)
+  const end = Number(loc.end)
+  const flank = 2000
+  const locStr = `${loc.seqid}:${Math.max(1, start - flank)}..${end + flank}`
+  
+  const p = new URLSearchParams()
+  p.set('assembly', 'vigun.IT97K-499-35.gnm1')
+  p.set('loc', locStr)
+  p.set('tracks', `${GFF_TRACK_ID},${VCF_TRACK_ID}`)
+  
+  return `${JBROWSE_BASE}?${p.toString()}`
+})
+
+// Helper: 点击示例时触发
+function fill(id: string) {
+  geneInput.value = id
+  reloadRoute()
+}
+
+// Load Data
+async function loadAll() {
+  const asm = route.params.assembly as string || 'it97'
+  const geneId = route.params.gene as string 
+  
+  // 如果没有 geneId（在首页），清空数据，显示欢迎页
+  if (!geneId) {
+    geneInput.value = ''
+    geneJson.value = null
+    varJson.value = null
+    loading.value = false
+    return
+  }
+
+  loading.value = true
+  geneInput.value = geneId
+  samplesetInput.value = (route.query.sampleset as string) || 'all'
+  
+  // 先置空，触发骨架屏
+  geneJson.value = null
+  varJson.value = null
+  varErr.value = ''
+
+  try {
+    // 1. Gene
+    const gRes = await fetch(`${API_BASE}/a/${asm}/gene/${geneId}`)
+    if (!gRes.ok) throw new Error('Gene not found')
+    geneJson.value = await gRes.json()
+    
+    // 2. Variants
+    const loc = geneJson.value.location
+    const s = Math.max(1, loc.start - 2000)
+    const e = loc.end + 2000
+    
+    const vRes = await fetch(`${API_BASE}/a/${asm}/variants/region?seqid=${loc.seqid}&start=${s}&end=${e}&sampleset=${samplesetInput.value}`)
+    varJson.value = await vRes.json()
+    
+  } catch (e: any) {
+    console.error(e)
+    varErr.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+// 监听路由变化
+watch(() => route.fullPath, loadAll, { immediate: true })
+
+// 跳转函数
+function reloadRoute() {
+  if (!geneInput.value) return
+  router.push({
+    path: `/gene/it97/${geneInput.value}`,
+    query: { sampleset: samplesetInput.value }
+  })
+}
+</script>
+
+<style scoped>
+/* 样式保持不变，沿用上一版的 CSS */
+.page { height: 100vh; padding: 12px; background: #f3f4f6; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+.layout { display: grid; grid-template-columns: 1fr 360px; gap: 12px; height: 100%; }
+.main { overflow: hidden; display: flex; flex-direction: column; }
+.side { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+
+.card { background: #fff; border-radius: 8px; padding: 12px; border: 1px solid #e5e7eb; display: flex; flex-direction: column; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
+.mainCard { height: 100%; padding: 0; position: relative; }
+
+.cardHeader { padding: 10px 15px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; background: #fafafa; }
+.cardTitle { font-weight: 700; font-size: 14px; color: #374151; }
+.tag { font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 600; text-transform: uppercase; }
+.loading-tag { background: #fff7ed; color: #c2410c; }
+.success-tag { background: #f0fdf4; color: #15803d; }
+.info-tag { background: #eff6ff; color: #1e3a8a; }
+.badge { background: #eff6ff; color: #1d4ed8; padding: 1px 6px; border-radius: 99px; font-size: 11px; margin-left: 6px; }
+
+.jbrowseFrame { width: 100%; height: 100%; border: none; background: #fff; }
+
+.empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; color: #6b7280; text-align: center; background: #f9fafb; }
+.empty-icon { font-size: 48px; margin-bottom: 16px; opacity: 0.8; }
+.empty-state h3 { margin: 0 0 8px 0; color: #111827; }
+.empty-state p { margin: 0; font-size: 13px; max-width: 260px; line-height: 1.5; }
+.link { color: #2563eb; cursor: pointer; text-decoration: underline; font-weight: 600; }
+.examples { margin-top: 20px; font-size: 12px; color: #9ca3af; }
+
+.form-group { margin-bottom: 10px; }
+.form-group label { display: block; font-size: 11px; font-weight: 600; color: #4b5563; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+.inp { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; box-sizing: border-box; font-size: 13px; transition: border-color 0.2s; }
+.inp:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,0.1); }
+.inp::placeholder { color: #9ca3af; }
+
+.btn { width: 100%; padding: 10px; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; transition: background 0.2s; }
+.btn:hover:not(:disabled) { background: #1d4ed8; }
+.btn:disabled { background: #93c5fd; cursor: wait; }
+
+.kv-list { font-size: 13px; line-height: 1.6; }
+.kv { display: flex; justify-content: space-between; border-bottom: 1px dashed #f3f4f6; padding: 4px 0; }
+.hint { font-size: 12px; color: #9ca3af; font-style: italic; padding: 10px 0; text-align: center; }
+.hint-box { background: #f9fafb; padding: 20px; text-align: center; color: #6b7280; border-radius: 6px; font-size: 12px; margin-top: 10px; }
+.err { color: #dc2626; font-size: 12px; background: #fef2f2; padding: 8px; border-radius: 4px; border: 1px solid #fecaca; }
+
+.table-container { flex: 1; overflow: auto; border: 1px solid #e5e7eb; border-radius: 6px; margin-top: 8px; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.data-table th { background: #f8fafc; position: sticky; top: 0; z-index: 1; text-align: left; padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #475569; }
+.data-table td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; color: #334155; }
+.hover-row:hover { background: #f8fafc; }
+.base-tag { display: inline-block; width: 16px; text-align: center; font-weight: bold; }
+.base-tag.alt { color: #dc2626; }
+.small-text { font-size: 10px; color: #64748b; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.skeleton-box { background: #f3f4f6; animation: pulse 1.5s infinite; width: 100%; }
+.skeleton-text { height: 12px; background: #f3f4f6; margin-bottom: 6px; border-radius: 4px; animation: pulse 1.5s infinite; }
+
+@keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
+</style>

@@ -1,0 +1,246 @@
+<template>
+  <div class="layout">
+    <!-- LEFT -->
+    <section class="col left">
+      <div class="card">
+        <div class="card-title">Controls</div>
+
+        <div class="form">
+          <label>assembly</label>
+          <input v-model="assembly" />
+
+          <label>gene</label>
+          <input v-model="geneId" />
+
+          <label>sampleset</label>
+          <input v-model="sampleset" />
+
+          <button @click="reloadAll">Reload</button>
+
+          <div class="hint">提示：后续把 sampleset 做成 pop 下拉框即可。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MID -->
+    <section class="mid">
+      <div class="card">
+        <div class="card-title">Genome Browser (JBrowse2 iframe)</div>
+        <iframe class="jbrowseFrame" :src="jbrowseSrc" />
+      </div>
+    </section>
+
+    <!-- RIGHT -->
+    <section class="col right">
+      <div class="card">
+        <div class="card-title">Gene Summary</div>
+        <div v-if="geneErr" class="err">{{ geneErr }}</div>
+        <pre v-else class="pre">{{ geneJson }}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Expression (FPKM)</div>
+        <div v-if="exprErr" class="err">{{ exprErr }}</div>
+        <pre v-else class="pre">{{ exprJson }}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Variants (Region)</div>
+        <div v-if="varErr" class="err">{{ varErr }}</div>
+        <pre v-else class="pre">{{ varJson }}</pre>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+type GeneResp = {
+  assembly: string
+  gene_id: string
+  name?: string
+  location?: { seqid: string; start: number; end: number; strand?: string }
+}
+
+const route = useRoute()
+const router = useRouter()
+
+const assembly  = ref(String(route.params.assembly || 'it97'))
+const geneId    = ref(String(route.params.gene || 'Vigun01g000110.1'))
+const sampleset = ref(String(route.query.sampleset || 'all'))
+
+const geneObj = ref<GeneResp | null>(null)
+
+const geneJson = ref('')
+const exprJson = ref('')
+const varJson  = ref('')
+
+const geneErr = ref('')
+const exprErr = ref('')
+const varErr  = ref('')
+
+/**
+ * JBrowse iframe：优先用环境变量
+ *   VITE_JBROWSE_URL=http://10.2.18.77:xxxx/...
+ * 没设就先给一个占位（你自己改成真实 jbrowse 地址即可）
+ */
+const jbrowseBase = import.meta.env.VITE_JBROWSE_URL || 'http://10.2.18.77:3000'
+const jbrowseSrc = computed(() => jbrowseBase)
+
+async function getJson(url: string) {
+  const r = await fetch(url)
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+  return r.json()
+}
+
+async function loadGene() {
+  geneErr.value = ''
+  try {
+    const data = await getJson(`/api/v1/a/${assembly.value}/gene/${encodeURIComponent(geneId.value)}`)
+    geneObj.value = data as GeneResp
+    geneJson.value = JSON.stringify(data, null, 2)
+  } catch (e: any) {
+    geneErr.value = String(e?.message || e)
+    geneObj.value = null
+    geneJson.value = ''
+  }
+}
+
+async function loadExpr() {
+  exprErr.value = ''
+  try {
+    const data = await getJson(`/api/v1/${assembly.value}/expression/gene/${encodeURIComponent(geneId.value)}`)
+    exprJson.value = JSON.stringify(data, null, 2)
+  } catch (e: any) {
+    exprErr.value = String(e?.message || e)
+    exprJson.value = ''
+  }
+}
+
+async function loadVars() {
+  varErr.value = ''
+  try {
+    // 优先用 gene 的 location；否则给个兜底区间
+    const loc = geneObj.value?.location
+    const seqid = loc?.seqid || 'vigun.IT97K-499-35.gnm1.Vu01'
+    const start = loc?.start || 100000
+    const end   = loc?.end   || 100100
+
+    const url = `/api/v1/${assembly.value}/variants/region?seqid=${encodeURIComponent(seqid)}&start=${start}&end=${end}&sampleset=${encodeURIComponent(sampleset.value)}`
+    const data = await getJson(url)
+    varJson.value = JSON.stringify(data, null, 2)
+  } catch (e: any) {
+    varErr.value = String(e?.message || e)
+    varJson.value = ''
+  }
+}
+
+async function reloadAll() {
+  // 把输入同步到 URL（不依赖 route name，避免你路由命名不一致）
+  router.replace({
+    path: `/gene/${assembly.value}/${geneId.value}`,
+    query: { sampleset: sampleset.value }
+  }).catch(() => {})
+
+  await loadGene()
+  await loadExpr()
+  await loadVars()
+}
+
+onMounted(() => {
+  reloadAll()
+})
+</script>
+
+<style scoped>
+/* ====== 关键：2:6:2 三栏 ====== */
+.layout{
+  display: grid;
+  grid-template-columns: 2fr 6fr 2fr;   /* 2:6:2 */
+  gap: 12px;
+  height: 100vh;
+  padding: 12px;
+  box-sizing: border-box;
+  align-items: start;
+}
+
+.col{
+  min-width: 260px;      /* 左右别太窄 */
+  overflow: auto;
+}
+
+.mid{
+  min-width: 720px;      /* 中间尽量宽 */
+  overflow: hidden;
+}
+
+.jbrowseFrame{
+  width: 100%;
+  height: calc(100vh - 90px);  /* 让中间像工作台 */
+  border: 0;
+  border-radius: 12px;
+}
+
+/* ====== 轻量卡片样式（不追求花哨，先干净） ====== */
+.card{
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  padding: 12px;
+  margin-bottom: 12px;
+  box-shadow: 0 2px 10px rgba(0,0,0,.04);
+}
+
+.card-title{
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+.form{
+  display: grid;
+  gap: 8px;
+}
+
+label{
+  font-size: 13px;
+  color: #374151;
+}
+
+input{
+  padding: 8px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+}
+
+button{
+  padding: 10px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  background: #fff;
+}
+
+.hint{
+  margin-top: 6px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.err{
+  color: #b91c1c;
+  padding: 6px 8px;
+}
+
+.pre{
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow: auto;
+  background: #f8fafc;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px dashed #e5e7eb;
+}

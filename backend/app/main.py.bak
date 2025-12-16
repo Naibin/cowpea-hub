@@ -1,0 +1,120 @@
+import subprocess
+import os
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="Cowpea Adapter API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ================= 配置区 =================
+# 1. GFF3 文件路径 (保持不变)
+GFF_FILE = "/DATABASE-1/Cowpea_Hifi/01_DB/genome_gff3/vigun.IT97K-499-35.gnm1.ann2.FD7K.gene_models_main.gff3.gz"
+
+# 2. VCF 文件路径 (根据你的 config.json 推断)
+# ⚠️ 如果上面的 ls 命令显示文件不在那里，请修改这里 ⚠️
+VCF_FILE = "/var/www/jbrowse2/cowpea_YSD20_vs_SRR22136228.reheader.vcf.gz"
+# =========================================
+
+def find_gene_in_gff(gene_id: str):
+    """从 GFF3 查找基因坐标"""
+    if not os.path.exists(GFF_FILE):
+        return None
+    try:
+        cmd = f"zgrep -m 1 '{gene_id}' '{GFF_FILE}'"
+        result = subprocess.check_output(cmd, shell=True, text=True)
+        if not result: return None
+        parts = result.strip().split('\t')
+        if len(parts) < 9: return None
+        return {
+            "seqid": parts[0],
+            "start": int(parts[3]),
+            "end": int(parts[4]),
+            "strand": parts[6]
+        }
+    except Exception:
+        return None
+
+def fetch_variants_from_vcf(seqid: str, start: int, end: int):
+    """使用 tabix 获取指定区域的变异"""
+    if not os.path.exists(VCF_FILE):
+        print(f"VCF File not found: {VCF_FILE}")
+        return []
+    
+    # tabix 命令格式: tabix <file> <chrom>:<start>-<end>
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["tabix", VCF_FILE, region]
+    
+    variants = []
+    try:
+        # 运行 tabix
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"Tabix Error: {result.stderr}")
+            return []
+            
+        for line in result.stdout.splitlines():
+            # VCF 格式: #CHROM POS ID REF ALT QUAL FILTER INFO ...
+            cols = line.split('\t')
+            if len(cols) < 5: continue
+            
+            # 简单解析 INFO 字段 (例如取 DP=...)
+            info_str = cols[7]
+            
+            variants.append({
+                "seqid": cols[0],
+                "pos": int(cols[1]),
+                "ref": cols[3],
+                "alt": cols[4],
+                "info": info_str
+            })
+    except Exception as e:
+        print(f"Subprocess Error: {e}")
+        return []
+        
+    return variants
+
+@app.get("/")
+def root():
+    return {"ok": True}
+
+@app.get("/api/v1/a/{assembly}/gene/{gene_id}")
+def gene(assembly: str, gene_id: str):
+    real_loc = find_gene_in_gff(gene_id)
+    if not real_loc:
+        raise HTTPException(status_code=404, detail="Gene not found")
+    return {
+        "gene_id": gene_id,
+        "location": real_loc
+    }
+
+@app.get("/api/v1/a/{assembly}/expression/gene/{gene_id}")
+def expression(assembly: str, gene_id: str):
+    # 模拟数据
+    return {
+        "gene_id": gene_id,
+        "samples": [{"tissue": "leaf", "value": 12.3}, {"tissue": "root", "value": 3.4}]
+    }
+
+@app.get("/api/v1/a/{assembly}/variants/region")
+def variants_region(
+    assembly: str,
+    seqid: str = Query(...),
+    start: int = Query(..., ge=0),
+    end: int = Query(..., ge=0),
+    sampleset: str = Query("all"),
+):
+    # 调用 Tabix
+    vars_list = fetch_variants_from_vcf(seqid, start, end)
+    
+    return {
+        "region": {"seqid": seqid, "start": start, "end": end},
+        "count": len(vars_list),
+        "variants": vars_list
+    }

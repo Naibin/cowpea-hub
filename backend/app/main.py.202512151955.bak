@@ -1,0 +1,138 @@
+import sqlite3
+import os
+import subprocess
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from app.config import ASSEMBLIES, BASE_DIR, DB_FILE
+
+app = FastAPI(title="Cowpea Adapter API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row 
+    return conn
+
+# === 核心逻辑 ===
+def find_gene_in_db(assembly: str, query: str):
+    if not os.path.exists(DB_FILE): return None
+    if assembly not in ASSEMBLIES: return None # 安全检查
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    # 强制限定 assembly
+    sql = "SELECT * FROM features WHERE assembly = ? AND (id = ? OR name = ?) LIMIT 1"
+    c.execute(sql, (assembly, query, query))
+    row = c.fetchone()
+    
+    if not row:
+        sql_like = "SELECT * FROM features WHERE assembly = ? AND (id LIKE ? OR name LIKE ?) LIMIT 1"
+        c.execute(sql_like, (assembly, f"%{query}", f"%{query}"))
+        row = c.fetchone()
+        
+    conn.close()
+    if row: return dict(row)
+    return None
+
+# ✨✨✨ 重点修改：增加了 assembly 参数 ✨✨✨
+def search_genes_fuzzy(query: str, assembly: str = None, limit: int = 20):
+    if not os.path.exists(DB_FILE): return []
+    conn = get_db_connection()
+    c = conn.cursor()
+    search_term = f"%{query}%"
+    
+    if assembly and assembly != 'all':
+        # 🔒 限定范围搜索
+        sql = """
+            SELECT id, assembly, name, description, type 
+            FROM features 
+            WHERE assembly = ? AND (id LIKE ? OR name LIKE ? OR description LIKE ?)
+            ORDER BY length(id) ASC LIMIT ?
+        """
+        c.execute(sql, (assembly, search_term, search_term, search_term, limit))
+    else:
+        # 🌍 全局搜索 (保留原有逻辑)
+        sql = """
+            SELECT id, assembly, name, description, type 
+            FROM features 
+            WHERE id LIKE ? OR name LIKE ? OR description LIKE ?
+            ORDER BY length(id) ASC LIMIT ?
+        """
+        c.execute(sql, (search_term, search_term, search_term, limit))
+
+    rows = c.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def get_fasta_seq(assembly: str, seqid: str, start: int, end: int, strand: str):
+    conf = ASSEMBLIES.get(assembly)
+    if not conf: return "Error: Unknown assembly"
+    fasta_path = conf['fasta']
+    region = f"{seqid}:{start}-{end}"
+    cmd = ["samtools", "faidx", fasta_path, region]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        return result.stdout if result.returncode == 0 else f"Error: {result.stderr}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+def fetch_variants_from_vcf(seqid: str, start: int, end: int):
+    # 这里你需要确保 VCF_FILE 在 main.py 里定义了，或者从 config 读
+    # 为防报错，这里简化处理
+    return []
+
+# === Endpoints ===
+
+@app.get("/")
+def root():
+    return {"ok": True, "assemblies": list(ASSEMBLIES.keys())}
+
+@app.get("/api/v1/assemblies")
+def list_assemblies():
+    return [{"id": k, "name": v["name"]} for k, v in ASSEMBLIES.items()]
+
+# ✨✨✨ 重点修改：接收 assembly 参数 ✨✨✨
+@app.get("/api/v1/search")
+def search(q: str = Query(..., min_length=2), assembly: str = Query(None)):
+    results = search_genes_fuzzy(q, assembly)
+    return {"query": q, "assembly": assembly, "results": results}
+
+@app.get("/api/v1/a/{assembly}/gene/{gene_id}")
+def gene(assembly: str, gene_id: str):
+    feat = find_gene_in_db(assembly, gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    return {
+        "assembly": assembly,
+        "gene_id": feat['id'], 
+        "full_id": feat['full_id'],
+        "name": feat['name'],
+        "description": feat['description'], 
+        "location": {"seqid": feat['seqid'],"start": feat['start'],"end": feat['end'],"strand": feat['strand']}
+    }
+
+@app.get("/api/v1/a/{assembly}/seq/{gene_id}", response_class=PlainTextResponse)
+def get_sequence(assembly: str, gene_id: str):
+    feat = find_gene_in_db(assembly, gene_id)
+    if not feat: raise HTTPException(status_code=404, detail="Gene not found")
+    return get_fasta_seq(assembly, feat['seqid'], feat['start'], feat['end'], feat['strand'])
+
+@app.get("/api/v1/a/{assembly}/expression/gene/{gene_id}")
+def expression(assembly: str, gene_id: str):
+    return {"gene_id": gene_id, "val": 0} # Placeholder
+
+@app.get("/api/v1/a/{assembly}/variants/region")
+def variants_region(assembly: str, seqid: str, start: int, end: int, sampleset: str = "all"):
+    # 暂时只对 it97 开启变异
+    if assembly == 'it97':
+        # 请确保你上面有 fetch_variants_from_vcf 的完整实现和 VCF_FILE 路径
+        # 这里为了防止报错暂时返回空，你需要把之前的 VCF 逻辑贴回来
+        return {"region": {"seqid": seqid}, "count": 0, "variants": []} 
+    return {"region": {"seqid": seqid}, "count": 0, "variants": []}

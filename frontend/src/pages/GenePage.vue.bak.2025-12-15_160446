@@ -1,0 +1,367 @@
+<template>
+  <div class="page">
+    <!-- LEFT: JBrowse (占满左侧) -->
+    <div class="left">
+      <iframe
+        class="jbrowse"
+        :src="jbrowseUrl"
+        loading="lazy"
+        referrerpolicy="no-referrer"
+      />
+    </div>
+
+    <!-- RIGHT: Cards（Gene/Expr/Var + Controls放最下面） -->
+    <aside class="right">
+      <section class="card">
+        <h3>Gene Summary</h3>
+        <div v-if="errGene" class="err">{{ errGene }}</div>
+        <pre v-else-if="gene">{{ pretty(gene) }}</pre>
+        <div v-else class="hint">Loading…</div>
+      </section>
+
+      <section class="card">
+        <h3>Expression (FPKM)</h3>
+        <div v-if="errExpr" class="err">{{ errExpr }}</div>
+        <pre v-else-if="expr">{{ pretty(expr) }}</pre>
+        <div v-else class="hint">Loading…</div>
+      </section>
+
+      <section class="card">
+        <h3>Variants (Region)</h3>
+        <div v-if="errVar" class="err">{{ errVar }}</div>
+        <pre v-else-if="vars">{{ pretty(vars) }}</pre>
+        <div v-else class="hint">Waiting gene location…</div>
+      </section>
+
+      <!-- Controls 放最下面 -->
+      <section class="card controls">
+        <h3>Controls</h3>
+
+        <label class="lbl">assembly</label>
+        <input v-model.trim="assembly" class="inp" placeholder="it97" />
+
+        <label class="lbl">gene</label>
+        <input v-model.trim="geneId" class="inp" placeholder="Vigun01g000110.1" />
+
+        <label class="lbl">sampleset</label>
+        <input v-model.trim="sampleset" class="inp" placeholder="all" />
+
+        <button class="btn" @click="reload">Reload</button>
+
+        <div class="hint">提示：后续把 sampleset 做成 pop 下拉框即可。</div>
+      </section>
+    </aside>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+/**
+ * 你现在的情况：后端路由看起来有两套：
+ *   A) /api/v1/a/{assembly}/gene/...
+ *   B) /api/v1/{assembly}/variants/region ...
+ * 所以这里做 fallback：先试 /api/v1/a，再试 /api/v1
+ */
+const API_PREFIX_CANDIDATES = ['/api/v1/a', '/api/v1'] as const
+
+// JBrowse base（你也可以在 .env 里配 VITE_JBROWSE_BASE）
+const JBROWSE_BASE =
+  (import.meta as any).env?.VITE_JBROWSE_BASE || 'http://10.2.18.77:7477/jbrowse2/'
+
+// short assembly -> JBrowse assembly name
+const JBROWSE_ASM_MAP: Record<string, string> = {
+  it97: 'vigun.IT97K-499-35.gnm1',
+}
+
+// flank bp
+const FLANK = 2000
+
+const route = useRoute()
+const router = useRouter()
+
+function pickParam(names: string[], fallback: string) {
+  for (const n of names) {
+    const v = (route.params as any)?.[n]
+    if (v !== undefined && v !== null && String(v).length) return String(v)
+  }
+  return fallback
+}
+
+const assembly = ref<string>(pickParam(['assembly'], 'it97'))
+const geneId = ref<string>(pickParam(['geneId', 'gene_id', 'gene'], 'Vigun01g000110.1'))
+const sampleset = ref<string>(String(route.query.sampleset ?? 'all'))
+
+// data
+const gene = ref<any>(null)
+const expr = ref<any>(null)
+const vars = ref<any>(null)
+
+const errGene = ref<string>('')
+const errExpr = ref<string>('')
+const errVar = ref<string>('')
+
+function pretty(x: any) {
+  return JSON.stringify(x, null, 2)
+}
+
+function clampStart(x: number) {
+  return x < 1 ? 1 : x
+}
+
+function getGeneLoc(g: any) {
+  const loc = g?.location
+  if (!loc) return null
+  const seqid = loc.seqid
+  const start = Number(loc.start)
+  const end = Number(loc.end)
+  if (!seqid || !Number.isFinite(start) || !Number.isFinite(end)) return null
+  return { seqid: String(seqid), start, end }
+}
+
+/** 生成 JBrowse iframe URL：自动跳到 gene ±2000bp */
+const jbrowseUrl = computed(() => {
+  const asm = JBROWSE_ASM_MAP[assembly.value] || assembly.value
+  const url = new URL(JBROWSE_BASE)
+
+  url.searchParams.set('assembly', asm)
+
+  const loc = getGeneLoc(gene.value)
+  if (loc) {
+    const s = clampStart(loc.start - FLANK)
+    const e = loc.end + FLANK
+    url.searchParams.set('loc', `${loc.seqid}:${s}..${e}`)
+  }
+  // tracks 是否激活：推荐你在 jbrowse config.json 的 defaultSession 里做（最稳）
+  return url.toString()
+})
+
+async function fetchJsonOrThrow(url: string) {
+  const r = await fetch(url, { headers: { Accept: 'application/json' } })
+  if (!r.ok) {
+    const t = await r.text().catch(() => '')
+    throw new Error(`${r.status} ${r.statusText}${t ? ` | ${t}` : ''}`)
+  }
+  return await r.json()
+}
+
+async function fetchWithFallback(pathA: string, pathB?: string) {
+  // pathA/pathB 都应该以 / 开头，例如：`/${asm}/gene/${id}`
+  const errors: string[] = []
+  for (const base of API_PREFIX_CANDIDATES) {
+    try {
+      return await fetchJsonOrThrow(`${base}${pathA}`)
+    } catch (e: any) {
+      errors.push(`[${base}${pathA}] ${e?.message || String(e)}`)
+    }
+    if (pathB) {
+      try {
+        return await fetchJsonOrThrow(`${base}${pathB}`)
+      } catch (e: any) {
+        errors.push(`[${base}${pathB}] ${e?.message || String(e)}`)
+      }
+    }
+  }
+  throw new Error(errors.join(' ; '))
+}
+
+let reqId = 0
+
+async function loadAll() {
+  const my = ++reqId
+
+  gene.value = null
+  expr.value = null
+  vars.value = null
+  errGene.value = ''
+  errExpr.value = ''
+  errVar.value = ''
+
+  const asm = encodeURIComponent(assembly.value)
+  const gid = encodeURIComponent(geneId.value)
+  const ss = encodeURIComponent(sampleset.value)
+
+  // 1) gene summary（你日志里有 /api/v1/a/it97/gene/... 200 OK）
+  try {
+    const g = await fetchWithFallback(`/${asm}/gene/${gid}`, `/${asm}/gene/${gid}`)
+    if (my !== reqId) return
+    gene.value = g
+  } catch (e: any) {
+    if (my !== reqId) return
+    errGene.value = `Failed to fetch gene summary: ${e?.message || String(e)}`
+    return
+  }
+
+  // 2) expression（你日志里是 /api/v1/a/it97/expression/gene/...）
+  try {
+    const ex = await fetchWithFallback(
+      `/${asm}/expression/gene/${gid}?sampleset=${ss}`,
+      `/${asm}/expression/gene/${gid}?sampleset=${ss}`,
+    )
+    if (my !== reqId) return
+    expr.value = ex
+  } catch (e: any) {
+    if (my !== reqId) return
+    errExpr.value = `Failed to fetch expression: ${e?.message || String(e)}`
+  }
+
+  // 3) variants：按 region 查（不要再打 /variants/gene，那条你后端明确 404）
+  const loc = getGeneLoc(gene.value)
+  if (!loc) {
+    errVar.value = 'Error: gene location is missing (seqid/start/end)'
+    return
+  }
+  const s = clampStart(loc.start - FLANK)
+  const e = loc.end + FLANK
+
+  try {
+    // 先试 /api/v1/a/{asm}/variants/region，再试 /api/v1/{asm}/variants/region
+    const v = await fetchWithFallback(
+      `/${asm}/variants/region?seqid=${encodeURIComponent(loc.seqid)}&start=${s}&end=${e}&sampleset=${ss}`,
+      `/${asm}/variants/region?seqid=${encodeURIComponent(loc.seqid)}&start=${s}&end=${e}&sampleset=${ss}`,
+    )
+    if (my !== reqId) return
+    vars.value = v
+  } catch (e: any) {
+    if (my !== reqId) return
+    errVar.value = `Failed to fetch variants(region): ${e?.message || String(e)}`
+  }
+}
+
+// URL 改了就重载
+watch(
+  () => [route.params, route.query],
+  () => {
+    assembly.value = pickParam(['assembly'], assembly.value || 'it97')
+    geneId.value = pickParam(['geneId', 'gene_id', 'gene'], geneId.value || 'Vigun01g000110.1')
+    sampleset.value = String(route.query.sampleset ?? sampleset.value ?? 'all')
+    loadAll()
+  },
+  { deep: true, immediate: true },
+)
+
+function reload() {
+  router.push({
+    path: `/gene/${assembly.value}/${geneId.value}`,
+    query: { sampleset: sampleset.value },
+  })
+}
+</script>
+
+<style scoped>
+.page{
+  height: 100vh;
+  box-sizing: border-box;
+  padding: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 16fr) minmax(320px, 2fr); /* 16:2 */
+  gap: 12px;
+}
+
+.left{
+  min-width: 0;
+  height: 100%;
+}
+
+.jbrowse{
+  width: 100%;
+  height: 100%;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.right{
+  min-width: 0;
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.card{
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 12px;
+  background: #fff;
+}
+
+.controls{
+  margin-top: auto; /* 关键：Controls 挂到最底部 */
+}
+
+h3{
+  margin: 0 0 8px 0;
+  font-size: 14px;
+}
+
+pre{
+  margin: 0;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid #eef2f7;
+  background: #fafafa;
+  overflow: auto;
+  max-height: 240px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.lbl{
+  display: block;
+  font-size: 12px;
+  margin-top: 10px;
+  margin-bottom: 6px;
+  color: #111827;
+}
+
+.inp{
+  width: 100%;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 10px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+.btn{
+  width: 100%;
+  margin-top: 12px;
+  border: 1px solid #111827;
+  border-radius: 10px;
+  padding: 10px;
+  background: #fff;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.err{
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  padding: 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.hint{
+  color: #6b7280;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+/* 窄屏时自动纵向堆叠（手机/半屏） */
+@media (max-width: 1100px){
+  .page{
+    grid-template-columns: 1fr;
+    grid-template-rows: 60vh auto;
+  }
+  .right{
+    height: auto;
+    max-height: 40vh;
+  }
+}
+</style>
